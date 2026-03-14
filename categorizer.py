@@ -1,9 +1,38 @@
+import json
+import re
 import time
 from dataclasses import dataclass
-from anthropic import Anthropic, RateLimitError
 from scanner import FileItem
 
 BATCH_SIZE = 30
+
+# Provider configs: (model_id, input_price_per_M, output_price_per_M)
+MODELS = {
+    "Claude Sonnet 4": {
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-20250514",
+        "input_price": 3,
+        "output_price": 15,
+    },
+    "Claude Haiku 3.5": {
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5-20251001",
+        "input_price": 0.80,
+        "output_price": 4,
+    },
+    "GPT-4o": {
+        "provider": "openai",
+        "model": "gpt-4o",
+        "input_price": 2.50,
+        "output_price": 10,
+    },
+    "GPT-4o Mini": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "input_price": 0.15,
+        "output_price": 0.60,
+    },
+}
 
 
 @dataclass
@@ -18,11 +47,12 @@ class Suggestion:
 class UsageInfo:
     input_tokens: int = 0
     output_tokens: int = 0
+    input_price: float = 0  # per million
+    output_price: float = 0  # per million
 
     @property
     def cost(self) -> float:
-        # Claude Sonnet pricing: $3/M input, $15/M output
-        return (self.input_tokens * 3 + self.output_tokens * 15) / 1_000_000
+        return (self.input_tokens * self.input_price + self.output_tokens * self.output_price) / 1_000_000
 
     @property
     def cost_display(self) -> str:
@@ -42,7 +72,8 @@ Rules:
 - Keep reasoning to 1-2 sentences.
 - You must return suggestions for ALL files listed."""
 
-TOOL_SCHEMA = {
+# Anthropic tool schema
+ANTHROPIC_TOOL_SCHEMA = {
     "name": "suggest_categorization",
     "description": "Suggest destination folders for a batch of files",
     "input_schema": {
@@ -63,6 +94,34 @@ TOOL_SCHEMA = {
             }
         },
         "required": ["suggestions"],
+    },
+}
+
+# OpenAI function schema
+OPENAI_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "suggest_categorization",
+        "description": "Suggest destination folders for a batch of files",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "suggestions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file_name": {"type": "string", "description": "Exact file name from the input"},
+                            "suggested_path": {"type": "string", "description": "Relative path within destination folder"},
+                            "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                            "reasoning": {"type": "string", "description": "1-2 sentence explanation"},
+                        },
+                        "required": ["file_name", "suggested_path", "confidence", "reasoning"],
+                    },
+                }
+            },
+            "required": ["suggestions"],
+        },
     },
 }
 
@@ -89,13 +148,10 @@ def _build_file_list(files: list[FileItem]) -> str:
     return "\n".join(lines)
 
 
-def _call_claude(api_key: str, files: list[FileItem], dest_folders: list[str], dest_root: str) -> tuple[list[Suggestion], UsageInfo]:
-    client = Anthropic(api_key=api_key)
-
+def _build_user_message(files: list[FileItem], dest_folders: list[str], dest_root: str) -> str:
     folder_tree = _build_folder_tree(dest_root, dest_folders)
     file_list = _build_file_list(files)
-
-    user_message = f"""## Destination folder tree
+    return f"""## Destination folder tree
 {folder_tree}
 
 ## Files to categorize
@@ -103,52 +159,97 @@ def _call_claude(api_key: str, files: list[FileItem], dest_folders: list[str], d
 
 Suggest the best destination subfolder for each file. Use the suggest_categorization tool."""
 
-    # Retry with backoff on rate limit
+
+def _parse_suggestions(data: list[dict]) -> list[Suggestion]:
+    suggestions = []
+    for item in data:
+        path = item["suggested_path"].lstrip("/")
+        if ".." in path:
+            path = path.replace("..", "")
+        confidence = item.get("confidence", "low")
+        if confidence not in ("high", "medium", "low"):
+            confidence = "low"
+        suggestions.append(Suggestion(
+            file_name=item["file_name"],
+            suggested_path=path,
+            confidence=confidence,
+            reasoning=item.get("reasoning", ""),
+        ))
+    return suggestions
+
+
+def _call_anthropic(api_key: str, files: list[FileItem], dest_folders: list[str], dest_root: str, model: str) -> tuple[list[Suggestion], UsageInfo]:
+    from anthropic import Anthropic, RateLimitError
+
+    client = Anthropic(api_key=api_key)
+    user_message = _build_user_message(files, dest_folders, dest_root)
+
     max_retries = 3
     for attempt in range(max_retries):
         try:
             response = client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model=model,
                 max_tokens=4096,
                 system=SYSTEM_PROMPT,
-                tools=[TOOL_SCHEMA],
+                tools=[ANTHROPIC_TOOL_SCHEMA],
                 tool_choice={"type": "tool", "name": "suggest_categorization"},
                 messages=[{"role": "user", "content": user_message}],
             )
             break
         except RateLimitError:
             if attempt < max_retries - 1:
-                wait = 2 ** (attempt + 1)  # 2s, 4s, 8s
-                time.sleep(wait)
+                time.sleep(2 ** (attempt + 1))
             else:
                 raise
 
-    # Track usage
     usage = UsageInfo(
         input_tokens=response.usage.input_tokens,
         output_tokens=response.usage.output_tokens,
     )
 
-    # Extract tool use block
     for block in response.content:
         if block.type == "tool_use":
-            data = block.input["suggestions"]
-            suggestions = []
-            for item in data:
-                # Sanitize: no absolute paths or parent traversal
-                path = item["suggested_path"].lstrip("/")
-                if ".." in path:
-                    path = path.replace("..", "")
-                confidence = item.get("confidence", "low")
-                if confidence not in ("high", "medium", "low"):
-                    confidence = "low"
-                suggestions.append(Suggestion(
-                    file_name=item["file_name"],
-                    suggested_path=path,
-                    confidence=confidence,
-                    reasoning=item.get("reasoning", ""),
-                ))
-            return suggestions, usage
+            return _parse_suggestions(block.input["suggestions"]), usage
+
+    return [], usage
+
+
+def _call_openai(api_key: str, files: list[FileItem], dest_folders: list[str], dest_root: str, model: str) -> tuple[list[Suggestion], UsageInfo]:
+    from openai import OpenAI, RateLimitError
+
+    client = OpenAI(api_key=api_key)
+    user_message = _build_user_message(files, dest_folders, dest_root)
+
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                max_tokens=4096,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_message},
+                ],
+                tools=[OPENAI_TOOL_SCHEMA],
+                tool_choice={"type": "function", "function": {"name": "suggest_categorization"}},
+            )
+            break
+        except RateLimitError:
+            if attempt < max_retries - 1:
+                time.sleep(2 ** (attempt + 1))
+            else:
+                raise
+
+    usage = UsageInfo(
+        input_tokens=response.usage.prompt_tokens,
+        output_tokens=response.usage.completion_tokens,
+    )
+
+    # Extract function call
+    message = response.choices[0].message
+    if message.tool_calls:
+        args = json.loads(message.tool_calls[0].function.arguments)
+        return _parse_suggestions(args["suggestions"]), usage
 
     return [], usage
 
@@ -158,20 +259,32 @@ def categorize_files(
     files: list[FileItem],
     dest_folders: list[str],
     dest_root: str,
+    model_name: str = "Claude Sonnet 4",
 ) -> tuple[list[Suggestion], UsageInfo]:
-    """Categorize files using Claude API. Handles batching for large file lists."""
+    """Categorize files using AI. Handles batching for large file lists."""
     if not files:
         return [], UsageInfo()
 
-    all_suggestions = []
-    total_usage = UsageInfo()
+    model_config = MODELS[model_name]
+    provider = model_config["provider"]
+    model = model_config["model"]
 
-    # Process in batches with delay between calls
+    if provider == "anthropic":
+        call_fn = _call_anthropic
+    else:
+        call_fn = _call_openai
+
+    all_suggestions = []
+    total_usage = UsageInfo(
+        input_price=model_config["input_price"],
+        output_price=model_config["output_price"],
+    )
+
     for i in range(0, len(files), BATCH_SIZE):
         if i > 0:
-            time.sleep(1)  # 1s pause between batches
+            time.sleep(1)
         batch = files[i : i + BATCH_SIZE]
-        suggestions, usage = _call_claude(api_key, batch, dest_folders, dest_root)
+        suggestions, usage = call_fn(api_key, batch, dest_folders, dest_root, model)
         all_suggestions.extend(suggestions)
         total_usage.input_tokens += usage.input_tokens
         total_usage.output_tokens += usage.output_tokens

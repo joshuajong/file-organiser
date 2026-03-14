@@ -63,7 +63,7 @@ class TestValidation:
         at = AppTest.from_file("app.py", default_timeout=10)
         at.run()
 
-        at.session_state.api_key = "test-key"
+        at.session_state.anthropic_key = "test-key"
         at.session_state.source_path = "/nonexistent/path"
         at.session_state.dest_path = str(dest)
 

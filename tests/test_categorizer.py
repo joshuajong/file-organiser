@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 from scanner import FileItem
 from categorizer import (
     categorize_files, _build_folder_tree, _build_file_list,
-    Suggestion, UsageInfo,
+    Suggestion, UsageInfo, MODELS,
 )
 
 
@@ -46,18 +46,34 @@ class TestBuildFileList:
 
 class TestUsageInfo:
     def test_cost_calculation(self):
-        usage = UsageInfo(input_tokens=1000, output_tokens=500)
-        # $3/M input + $15/M output
+        usage = UsageInfo(input_tokens=1000, output_tokens=500, input_price=3, output_price=15)
         expected = (1000 * 3 + 500 * 15) / 1_000_000
         assert usage.cost == pytest.approx(expected)
 
     def test_cost_display(self):
-        usage = UsageInfo(input_tokens=1000, output_tokens=500)
+        usage = UsageInfo(input_tokens=1000, output_tokens=500, input_price=3, output_price=15)
         assert usage.cost_display.startswith("$")
 
     def test_zero_usage(self):
         usage = UsageInfo()
         assert usage.cost == 0.0
+
+
+class TestModels:
+    def test_has_anthropic_models(self):
+        anthropic_models = [k for k, v in MODELS.items() if v["provider"] == "anthropic"]
+        assert len(anthropic_models) >= 1
+
+    def test_has_openai_models(self):
+        openai_models = [k for k, v in MODELS.items() if v["provider"] == "openai"]
+        assert len(openai_models) >= 1
+
+    def test_all_models_have_required_fields(self):
+        for name, config in MODELS.items():
+            assert "provider" in config, f"{name} missing provider"
+            assert "model" in config, f"{name} missing model"
+            assert "input_price" in config, f"{name} missing input_price"
+            assert "output_price" in config, f"{name} missing output_price"
 
 
 class TestCategorizeFiles:
@@ -66,7 +82,7 @@ class TestCategorizeFiles:
         assert suggestions == []
         assert usage.input_tokens == 0
 
-    @patch("categorizer._call_claude")
+    @patch("categorizer._call_anthropic")
     def test_single_batch(self, mock_call):
         mock_call.return_value = (
             [Suggestion("file.txt", "Documents", "high", "reason")],
@@ -75,14 +91,14 @@ class TestCategorizeFiles:
         files = [FileItem(name="file.txt", path="/file.txt", extension=".txt",
                           size_bytes=10, item_type="file")]
 
-        suggestions, usage = categorize_files("key", files, ["Documents"], "/dest")
+        suggestions, usage = categorize_files("key", files, ["Documents"], "/dest", "Claude Sonnet 4")
 
         assert len(suggestions) == 1
         assert suggestions[0].file_name == "file.txt"
         assert usage.input_tokens == 100
         mock_call.assert_called_once()
 
-    @patch("categorizer._call_claude")
+    @patch("categorizer._call_anthropic")
     def test_multiple_batches(self, mock_call):
         mock_call.return_value = (
             [Suggestion("f.txt", "Docs", "high", "reason")],
@@ -95,22 +111,38 @@ class TestCategorizeFiles:
             for i in range(35)
         ]
 
-        suggestions, usage = categorize_files("key", files, ["Docs"], "/dest")
+        suggestions, usage = categorize_files("key", files, ["Docs"], "/dest", "Claude Sonnet 4")
 
         assert mock_call.call_count == 2
         assert usage.input_tokens == 200  # 100 per batch
         assert usage.output_tokens == 100
 
-    @patch("categorizer._call_claude")
-    def test_sanitizes_suggested_path(self, mock_call):
+    @patch("categorizer._call_openai")
+    def test_openai_model(self, mock_call):
         mock_call.return_value = (
             [Suggestion("file.txt", "Documents", "high", "reason")],
-            UsageInfo(),
+            UsageInfo(input_tokens=100, output_tokens=50),
         )
         files = [FileItem(name="file.txt", path="/file.txt", extension=".txt",
                           size_bytes=10, item_type="file")]
 
-        suggestions, _ = categorize_files("key", files, ["Documents"], "/dest")
-        # Path should not start with / or contain ..
-        assert not suggestions[0].suggested_path.startswith("/")
-        assert ".." not in suggestions[0].suggested_path
+        suggestions, usage = categorize_files("key", files, ["Documents"], "/dest", "GPT-4o")
+
+        assert len(suggestions) == 1
+        mock_call.assert_called_once()
+
+    @patch("categorizer._call_anthropic")
+    def test_cost_uses_model_pricing(self, mock_call):
+        mock_call.return_value = (
+            [Suggestion("file.txt", "Documents", "high", "reason")],
+            UsageInfo(input_tokens=1000, output_tokens=500),
+        )
+        files = [FileItem(name="file.txt", path="/file.txt", extension=".txt",
+                          size_bytes=10, item_type="file")]
+
+        _, usage = categorize_files("key", files, ["Documents"], "/dest", "Claude Sonnet 4")
+
+        # Should use Claude Sonnet 4 pricing
+        assert usage.input_price == MODELS["Claude Sonnet 4"]["input_price"]
+        assert usage.output_price == MODELS["Claude Sonnet 4"]["output_price"]
+        assert usage.cost > 0

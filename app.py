@@ -2,28 +2,29 @@ import json
 import streamlit as st
 from pathlib import Path
 from scanner import scan_source, scan_destination
-from categorizer import categorize_files
+from categorizer import categorize_files, MODELS
 from file_ops import execute_operations, undo_operations, delete_sources, restore_to_source
 
-# --- Persistent API Key ---
+# --- Persistent Config ---
 CONFIG_DIR = Path.home() / ".file-organizer"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 
-def load_saved_api_key() -> str:
+def load_config() -> dict:
     try:
         if CONFIG_FILE.exists():
-            data = json.loads(CONFIG_FILE.read_text())
-            return data.get("api_key", "")
+            return json.loads(CONFIG_FILE.read_text())
     except (json.JSONDecodeError, OSError):
         pass
-    return ""
+    return {}
 
 
-def save_api_key(key: str):
+def save_config(config: dict):
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps({"api_key": key}))
+        existing = load_config()
+        existing.update(config)
+        CONFIG_FILE.write_text(json.dumps(existing))
     except OSError:
         pass
 
@@ -37,11 +38,14 @@ st.markdown(
 )
 
 # --- Session State Defaults ---
+_config = load_config()
 DEFAULTS = {
     "step": "input",
     "source_path": str(Path.home() / "Downloads"),
     "dest_path": "",
-    "api_key": load_saved_api_key(),
+    "anthropic_key": _config.get("anthropic_key", ""),
+    "openai_key": _config.get("openai_key", ""),
+    "model_name": _config.get("model_name", "Claude Sonnet 4"),
     "usage": None,
     "scanned_files": [],
     "dest_folders": [],
@@ -58,8 +62,10 @@ for key, default in DEFAULTS.items():
         st.session_state[key] = default
 
 # Pre-fill widget keys with saved values so they survive page refresh
-if "_api_key_input" not in st.session_state and st.session_state.api_key:
-    st.session_state._api_key_input = st.session_state.api_key
+if "_anthropic_key_input" not in st.session_state and st.session_state.anthropic_key:
+    st.session_state._anthropic_key_input = st.session_state.anthropic_key
+if "_openai_key_input" not in st.session_state and st.session_state.openai_key:
+    st.session_state._openai_key_input = st.session_state.openai_key
 
 
 # --- Sidebar ---
@@ -67,18 +73,51 @@ with st.sidebar:
     st.title("\U0001F4C2 File Organizer")
     st.markdown("---")
 
-    def _update_api_key():
-        key = st.session_state._api_key_input
-        st.session_state.api_key = key
-        save_api_key(key)
+    # Model selector
+    model_options = list(MODELS.keys())
+    current_idx = model_options.index(st.session_state.model_name) if st.session_state.model_name in model_options else 0
 
-    st.text_input(
-        "Anthropic API Key",
-        type="password",
-        key="_api_key_input",
-        on_change=_update_api_key,
-        help="Your Claude API key. Saved locally so you only enter it once.",
+    def _update_model():
+        st.session_state.model_name = st.session_state._model_select
+        save_config({"model_name": st.session_state.model_name})
+
+    st.selectbox(
+        "AI Model",
+        options=model_options,
+        index=current_idx,
+        key="_model_select",
+        on_change=_update_model,
     )
+
+    provider = MODELS[st.session_state.model_name]["provider"]
+
+    # Show the relevant API key input based on selected model
+    if provider == "anthropic":
+        def _update_anthropic_key():
+            key = st.session_state._anthropic_key_input
+            st.session_state.anthropic_key = key
+            save_config({"anthropic_key": key})
+
+        st.text_input(
+            "Anthropic API Key",
+            type="password",
+            key="_anthropic_key_input",
+            on_change=_update_anthropic_key,
+            help="Get one at console.anthropic.com. Saved locally.",
+        )
+    else:
+        def _update_openai_key():
+            key = st.session_state._openai_key_input
+            st.session_state.openai_key = key
+            save_config({"openai_key": key})
+
+        st.text_input(
+            "OpenAI API Key",
+            type="password",
+            key="_openai_key_input",
+            on_change=_update_openai_key,
+            help="Get one at platform.openai.com. Saved locally.",
+        )
 
     st.markdown("---")
 
@@ -113,7 +152,7 @@ with st.sidebar:
 
     if st.session_state.step in ("review", "done"):
         if st.button("\U0001F504 Start Over", use_container_width=True):
-            keep_keys = {"api_key", "source_path", "dest_path"}
+            keep_keys = {"anthropic_key", "openai_key", "model_name", "source_path", "dest_path"}
             for key in list(st.session_state.keys()):
                 if key not in keep_keys and not key.startswith("_"):
                     del st.session_state[key]
@@ -125,9 +164,14 @@ with st.sidebar:
 
 # --- Validation & Scanning ---
 if scan_clicked:
+    # Determine which API key is needed
+    _provider = MODELS[st.session_state.model_name]["provider"]
+    _active_key = st.session_state.anthropic_key if _provider == "anthropic" else st.session_state.openai_key
+    _key_label = "Anthropic" if _provider == "anthropic" else "OpenAI"
+
     # Validate inputs
-    if not st.session_state.api_key:
-        st.session_state.error = "Please enter your Anthropic API key."
+    if not _active_key:
+        st.session_state.error = f"Please enter your {_key_label} API key."
     elif not Path(st.session_state.source_path).is_dir():
         st.session_state.error = f"Source folder not found: {st.session_state.source_path}"
     elif not st.session_state.dest_path or not Path(st.session_state.dest_path).is_dir():
@@ -149,7 +193,7 @@ if st.session_state.step == "input":
     st.header("Welcome to File Organizer")
     st.markdown("""
 **How it works:**
-1. Enter your **Anthropic API key** in the sidebar
+1. Pick your **AI model** (Claude or ChatGPT) and enter the API key in the sidebar
 2. Set the **source folder** (where your messy files are)
 3. Set the **destination folder** (where your organized folders are)
 4. Click **Scan & Analyze** — AI will suggest where each file should go
@@ -178,13 +222,17 @@ elif st.session_state.step == "scanning":
         st.session_state.step = "input"
         st.rerun()
 
-    with st.spinner(f"Analyzing {len(files)} items with AI..."):
+    _prov = MODELS[st.session_state.model_name]["provider"]
+    _key = st.session_state.anthropic_key if _prov == "anthropic" else st.session_state.openai_key
+
+    with st.spinner(f"Analyzing {len(files)} items with {st.session_state.model_name}..."):
         try:
             suggestions, usage = categorize_files(
-                api_key=st.session_state.api_key,
+                api_key=_key,
                 files=files,
                 dest_folders=folders,
                 dest_root=st.session_state.dest_path,
+                model_name=st.session_state.model_name,
             )
             st.session_state.suggestions = suggestions
             st.session_state.usage = usage
