@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Optional
 import shutil
 import os
+from activity_log import log_action
 
 
 @dataclass
@@ -35,11 +36,12 @@ def resolve_conflict(dest_path: Path) -> Path:
 def execute_operations(
     operations: list[dict],
     dest_root: str,
+    model: str = "",
 ) -> tuple[list[OpResult], list[str]]:
     """
     Execute file copy operations.
 
-    Each operation dict has: source_path, dest_folder, item_type.
+    Each operation dict has: source_path, dest_folder, item_type, confidence (optional).
     Returns (results, undo_paths).
     """
     results = []
@@ -49,9 +51,9 @@ def execute_operations(
         source = Path(op["source_path"])
         dest_folder = Path(dest_root) / op["dest_folder"]
         item_type = op["item_type"]
+        confidence = op.get("confidence", "")
 
         try:
-            # Create destination directory if needed
             dest_folder.mkdir(parents=True, exist_ok=True)
 
             dest_path = dest_folder / source.name
@@ -69,31 +71,30 @@ def execute_operations(
                 dest_path=str(dest_path),
                 success=True,
             ))
+            log_action("copy", source.name, str(source), str(dest_path),
+                       model=model, confidence=confidence)
 
         except FileNotFoundError:
             results.append(OpResult(
-                file_name=source.name,
-                source_path=str(source),
-                dest_path="",
-                success=False,
-                error="Source file not found",
+                file_name=source.name, source_path=str(source),
+                dest_path="", success=False, error="Source file not found",
             ))
+            log_action("copy", source.name, str(source), "",
+                       model=model, status="error", error="Source file not found")
         except PermissionError:
             results.append(OpResult(
-                file_name=source.name,
-                source_path=str(source),
-                dest_path="",
-                success=False,
-                error="Permission denied",
+                file_name=source.name, source_path=str(source),
+                dest_path="", success=False, error="Permission denied",
             ))
+            log_action("copy", source.name, str(source), "",
+                       model=model, status="error", error="Permission denied")
         except OSError as e:
             results.append(OpResult(
-                file_name=source.name,
-                source_path=str(source),
-                dest_path="",
-                success=False,
-                error=str(e),
+                file_name=source.name, source_path=str(source),
+                dest_path="", success=False, error=str(e),
             ))
+            log_action("copy", source.name, str(source), "",
+                       model=model, status="error", error=str(e))
 
     return results, undo_paths
 
@@ -106,12 +107,18 @@ def undo_operations(undo_paths: list[str]) -> list[str]:
         try:
             if path.is_dir():
                 shutil.rmtree(str(path))
+                log_action("undo", path.name, dest_path=path_str)
             elif path.is_file():
                 os.remove(str(path))
+                log_action("undo", path.name, dest_path=path_str)
             else:
                 errors.append(f"Not found: {path_str}")
+                log_action("undo", path.name, dest_path=path_str,
+                           status="error", error="Not found")
         except OSError as e:
             errors.append(f"{path_str}: {e}")
+            log_action("undo", path.name, dest_path=path_str,
+                       status="error", error=str(e))
     return errors
 
 
@@ -123,12 +130,18 @@ def delete_sources(source_paths: list[str]) -> list[str]:
         try:
             if path.is_dir():
                 shutil.rmtree(str(path))
+                log_action("delete_source", path.name, source_path=path_str)
             elif path.is_file():
                 os.remove(str(path))
+                log_action("delete_source", path.name, source_path=path_str)
             else:
                 errors.append(f"Not found: {path_str}")
+                log_action("delete_source", path.name, source_path=path_str,
+                           status="error", error="Not found")
         except OSError as e:
             errors.append(f"{path_str}: {e}")
+            log_action("delete_source", path.name, source_path=path_str,
+                       status="error", error=str(e))
     return errors
 
 
@@ -141,15 +154,22 @@ def restore_to_source(operations: list[dict]) -> list[str]:
         try:
             if not dest.exists():
                 errors.append(f"Not found in destination: {dest}")
+                log_action("restore", source.name, str(source), str(dest),
+                           status="error", error="Not found in destination")
                 continue
             if source.exists():
                 errors.append(f"Already exists in source: {source.name}")
+                log_action("restore", source.name, str(source), str(dest),
+                           status="error", error="Already exists in source")
                 continue
             source.parent.mkdir(parents=True, exist_ok=True)
             if dest.is_dir():
                 shutil.copytree(str(dest), str(source))
             else:
                 shutil.copy2(str(dest), str(source))
+            log_action("restore", source.name, str(source), str(dest))
         except OSError as e:
             errors.append(f"{source.name}: {e}")
+            log_action("restore", source.name, str(source), str(dest),
+                       status="error", error=str(e))
     return errors

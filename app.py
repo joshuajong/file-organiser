@@ -379,6 +379,7 @@ elif st.session_state.step == "executing":
     files_by_name = {f.name: f for f in st.session_state.scanned_files}
 
     # Build operations list from selected files
+    suggestions_by_name = {s.file_name: s for s in st.session_state.suggestions}
     operations = []
     for s in st.session_state.suggestions:
         if st.session_state.selections.get(s.file_name, False):
@@ -388,10 +389,12 @@ elif st.session_state.step == "executing":
                     "source_path": file_item.path,
                     "dest_folder": st.session_state.edited_paths.get(s.file_name, s.suggested_path),
                     "item_type": file_item.item_type,
+                    "confidence": s.confidence,
                 })
 
     with st.spinner(f"Copying {len(operations)} items..."):
-        results, undo_paths = execute_operations(operations, st.session_state.dest_path)
+        results, undo_paths = execute_operations(
+            operations, st.session_state.dest_path, model=st.session_state.model_name)
         st.session_state.results = results
         st.session_state.undo_paths = undo_paths
 
