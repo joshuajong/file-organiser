@@ -1,4 +1,5 @@
 import json
+import keyring
 import streamlit as st
 from pathlib import Path
 from scanner import scan_source, scan_destination
@@ -8,6 +9,7 @@ from file_ops import execute_operations, undo_operations, delete_sources, restor
 # --- Persistent Config ---
 CONFIG_DIR = Path.home() / ".file-organizer"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+KEYRING_SERVICE = "file-organizer"
 
 
 def load_config() -> dict:
@@ -28,6 +30,23 @@ def save_config(config: dict):
     except OSError:
         pass
 
+
+def load_key(name: str) -> str:
+    try:
+        return keyring.get_password(KEYRING_SERVICE, name) or ""
+    except Exception:
+        return ""
+
+
+def save_key(name: str, value: str):
+    try:
+        if value:
+            keyring.set_password(KEYRING_SERVICE, name, value)
+        else:
+            keyring.delete_password(KEYRING_SERVICE, name)
+    except Exception:
+        pass
+
 # --- Page Config ---
 st.set_page_config(page_title="File Organizer", page_icon="\U0001F4C2", layout="wide")
 
@@ -43,8 +62,8 @@ DEFAULTS = {
     "step": "input",
     "source_path": str(Path.home() / "Downloads"),
     "dest_path": "",
-    "anthropic_key": _config.get("anthropic_key", ""),
-    "openai_key": _config.get("openai_key", ""),
+    "anthropic_key": load_key("anthropic_key"),
+    "openai_key": load_key("openai_key"),
     "model_name": _config.get("model_name", "Claude Sonnet 4"),
     "usage": None,
     "scanned_files": [],
@@ -96,7 +115,7 @@ with st.sidebar:
         def _update_anthropic_key():
             key = st.session_state._anthropic_key_input
             st.session_state.anthropic_key = key
-            save_config({"anthropic_key": key})
+            save_key("anthropic_key", key)
 
         st.text_input(
             "Anthropic API Key",
@@ -109,7 +128,7 @@ with st.sidebar:
         def _update_openai_key():
             key = st.session_state._openai_key_input
             st.session_state.openai_key = key
-            save_config({"openai_key": key})
+            save_key("openai_key", key)
 
         st.text_input(
             "OpenAI API Key",
