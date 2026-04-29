@@ -13,7 +13,6 @@ TEXT_EXTENSIONS = {
 }
 
 MAX_PREVIEW_CHARS = 500
-MAX_DEPTH = 5
 
 
 @dataclass
@@ -133,24 +132,17 @@ def scan_source(source_path: str) -> list[FileItem]:
 
 
 def scan_destination(dest_path: str) -> list[str]:
-    """Recursively scan destination folder and return all subfolder paths (relative)."""
+    """Scan top-level subfolders in the destination folder."""
     dest = Path(dest_path)
     if not dest.is_dir():
         return []
 
     folders = []
+    try:
+        for entry in sorted(dest.iterdir(), key=lambda e: e.name.lower()):
+            if entry.is_dir() and not entry.name.startswith("."):
+                folders.append(entry.name)
+    except OSError:
+        pass
 
-    def _walk(current: Path, relative: str, depth: int):
-        if depth > MAX_DEPTH:
-            return
-        try:
-            for entry in sorted(current.iterdir(), key=lambda e: e.name.lower()):
-                if entry.is_dir() and not entry.name.startswith("."):
-                    rel = f"{relative}/{entry.name}" if relative else entry.name
-                    folders.append(rel)
-                    _walk(entry, rel, depth + 1)
-        except OSError:
-            pass
-
-    _walk(dest, "", 0)
     return folders
